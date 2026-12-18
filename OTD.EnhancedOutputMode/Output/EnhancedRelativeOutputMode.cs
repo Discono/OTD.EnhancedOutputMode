@@ -2,8 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
-using OpenTabletDriver.Desktop.Interop;
 using OpenTabletDriver.Plugin.Attributes;
+using OpenTabletDriver.Plugin.DependencyInjection;
 using OpenTabletDriver.Plugin.Output;
 using OpenTabletDriver.Plugin.Platform.Pointer;
 using OpenTabletDriver.Plugin.Tablet;
@@ -12,200 +12,173 @@ using OpenTabletDriver.Plugin.Timing;
 using OTD.EnhancedOutputMode.Lib.Interface;
 using OTD.EnhancedOutputMode.Lib.Tools;
 using OTD.EnhancedOutputMode.Lib.Tablet;
-using OpenTabletDriver.Plugin;
 
 namespace OTD.EnhancedOutputMode.Output
 {
     [PluginName("Enhanced Relative Mode")]
-    public class EnhancedRelativeOutputMode : RelativeOutputMode, IPointerOutputMode<IRelativePointer>
+    public class EnhancedRelativeOutputMode : RelativeOutputMode
     {
-        private readonly TouchConvertedReport _touchConvertedReport = new TouchConvertedReport();
-        private IList<IFilter> _filters, preFilters, postFilters;
-        private ITabletReport _convertedReport;
-        private HPETDeltaStopwatch _Touchstopwatch = new(true);
-        private HPETDeltaStopwatch _penStopwatch = new(true);
-        private bool _firstReport = true;
+        private readonly TouchConvertedReport _touchConvertedReport;
+        private readonly ITabletReport _convertedReport;
+        private readonly HPETDeltaStopwatch _penStopwatch = new(true);
+        private bool _initialized = false;
+        private bool _skipReport = false;
         private uint _maxPressure = 1024;
         private int _lastTouchID = -1;
-        private Vector2 _lastTransformedPos;
+        private Vector2? _lastTransformedTouchPos;
         private Vector2 _lastPos;
-        private bool _skipReport = false;
 
-        public Matrix3x2 TransformationMatrix { get; private set; }
-        public Matrix3x2 TouchTransformationMatrix { get; private set; }
+#pragma warning disable CS8618
+        public EnhancedRelativeOutputMode()
+        {
+            _touchConvertedReport = new TouchConvertedReport();
+            _convertedReport = _touchConvertedReport;
+        }
+#pragma warning restore CS8618
 
-        public override IRelativePointer Pointer => SystemInterop.RelativePointer;
+        [Resolved]
+        public override IRelativePointer Pointer { set; get; }
 
-        public IList<IGateFilter> GateFilters { get; set; } = Array.Empty<IGateFilter>();
+        public Matrix3x2 TouchTransformationMatrix { get; protected set; }
+
+
         public IList<IAuxFilter> AuxFilters { get; set; } = Array.Empty<IAuxFilter>();
-        public TouchSettings TouchSettings { get; private set; } = TouchSettings.Default;
+
+        public TouchSettings TouchSettings { get; set; } = TouchSettings.Default;
+
+        public override TabletReference Tablet
+        {
+            get => base.Tablet;
+            set
+            {
+                _maxPressure = Tablet?.Properties.Specifications.Pen?.MaxPressure ?? 1024;
+                base.Tablet = value;
+            }
+        }
+
+        #region Initialization
 
         public void Initialize()
         {
-            if (Filters == null) return;
+            if (Elements == null || Tablet == null)
+                return;
 
-            TouchSettings = TouchSettings.Instance ?? TouchSettings.Default;
+            TouchSettings = Elements.OfType<TouchSettings>().FirstOrDefault() ?? TouchSettings.Default;
 
-            if (TouchSettings.Instance == null)
-                Console.WriteLine("TouchSettings instance is null");
-
-            GateFilters = Filters.OfType<IGateFilter>().ToList();
-            AuxFilters = Filters.OfType<IAuxFilter>().ToList();
-
-            FetchFilters();
+            // Gather custom filters
+            // TODO: someone replace this system with the IPositionedPipelineElement bullshit somehow
+            AuxFilters = Elements.OfType<IAuxFilter>().ToList();
 
             // Initialize filters that require initialization
-            foreach (var filter in Filters.OfType<IInitialize>())
+            foreach (var filter in Elements.OfType<IInitialize>())
                 filter.Initialize();
 
-            this._skipReport = true;
+            TouchTransformationMatrix = TransformationMatrix;
 
-            UpdateTransformMatrix();
-
-            // Someone asked for a feature to match the pen's speed in relative mode
             if (TouchSettings.MatchPenSensibilityInRelativeMode)
                 UpdateTouchTransformMatrix();
 
-            _convertedReport = _touchConvertedReport;
-            _maxPressure = Tablet?.Digitizer?.MaxPressure ?? 1024;
+            _maxPressure = TouchSettings.DisablePressureEmulation ? 0 : Tablet.Properties.Specifications.Pen?.MaxPressure ?? 1024;
 
-            // we don't want to initialize again
-            _firstReport = false;
+            _initialized = true;
         }
 
-        private void FetchFilters()
-        {
-            if (Info.Driver.InterpolatorActive)
-                this.preFilters = Filters.Where(t => t.FilterStage == FilterStage.PreTranspose).ToList();
-            else
-                this.preFilters = Filters.Where(t => t.FilterStage == FilterStage.PreTranspose || t.FilterStage == FilterStage.PreInterpolate).ToList();
-            
-            this.postFilters = Filters.Where(t => t.FilterStage == FilterStage.PostTranspose).ToList();
-        }
-
-        private void UpdateTransformMatrix()
-        {
-            TransformationMatrix = Matrix3x2.CreateRotation(
-                (float)(-Rotation * System.Math.PI / 180));
-
-            TransformationMatrix *= Matrix3x2.CreateScale(
-                Sensitivity.X * ((Tablet?.Digitizer?.Width / Tablet?.Digitizer?.MaxX) ?? 0.01f),
-                Sensitivity.Y * ((Tablet?.Digitizer?.Height / Tablet?.Digitizer?.MaxY) ?? 0.01f));
-
-            TouchTransformationMatrix = TransformationMatrix;
-        }
-
-        // This is only used when 
         private void UpdateTouchTransformMatrix()
         {
             // Pen & Touch digitizer suffer from a difference in resolution, 
             // resulting in different speeds for the same sensitivity.
-            var XMultiplier = Tablet.Digitizer.MaxX / TouchSettings.MaxX;
-            var YMultiplier = Tablet.Digitizer.MaxY / TouchSettings.MaxY;
+            var XMultiplier = Tablet.Properties.Specifications.Digitizer.MaxX / TouchSettings.MaxX;
+            var YMultiplier = Tablet.Properties.Specifications.Digitizer.MaxY / TouchSettings.MaxY;
 
             // This should achieve about the same speed as the pen
             TouchTransformationMatrix = TransformationMatrix * Matrix3x2.CreateScale(XMultiplier, YMultiplier);
         }
 
-        public override void Read(IDeviceReport report)
+        #endregion
+
+        #region Report Handling
+
+        public override void Consume(IDeviceReport report)
         {
-            if (_firstReport && Filters != null)
+            if(!_initialized)
                 Initialize();
 
-            if (report is ITouchReport touchReport)
+            base.Consume(report);
+        }
+
+        public override void Read(IDeviceReport deviceReport)
+        {
+            if (deviceReport is ITouchReport touchReport)
             {
-                if (HandleTouch(report, touchReport) == false)
+                if (TouchSettings == null || !TouchSettings.IsTouchToggled) return;
+
+                // Check if the pen was in range recently and skip report if it was
+                if (TouchSettings.DisableWhenPenInRange && _penStopwatch.Elapsed < TouchSettings.PenResetTimeSpan)
                     return;
-            }
-            else if (report is ITabletReport tabletReport)
-            {
-                if (Tablet.Digitizer.ActiveReportID.IsInRange(tabletReport.ReportID) && ShouldReport(report, ref tabletReport))
+
+                _touchConvertedReport.HandleReport(touchReport, _lastPos, _maxPressure);
+
+                // Cancel pressure on first report to avoid sudden panning
+                if (TouchSettings.DisablePressureEmulation == false && _lastTouchID == -1 && _touchConvertedReport.CurrentFirstTouchID != -1)
+                    _convertedReport.Pressure = 0;
+
+                if (_lastTouchID != _touchConvertedReport.CurrentFirstTouchID)
                 {
-                    if (Pointer is IVirtualTablet pressureHandler)
-                        pressureHandler.SetPressure((float)tabletReport.Pressure / (float)Tablet.Digitizer.MaxPressure);
+                    if (_touchConvertedReport.CurrentFirstTouchID == -1)
+                        base.Read(_convertedReport);
+                    else // The touch point that was moving the cursor changed, skip this report as it would cause a large delta
+                    {
+                        _lastPos = _convertedReport.Position;
+                        _skipReport = true;
+                    }
+                }
 
-                    _lastPos = tabletReport.Position;
+                _lastTouchID = _touchConvertedReport.CurrentFirstTouchID;
 
-                    if (Transpose(tabletReport) is Vector2 pos)
-                        Pointer.Translate(pos);
-
-                    // Restart the stopwatch since the pen is in range
-                    if (TouchSettings.DisableWhenPenInRange)
-                        _penStopwatch.Restart();
+                // Skip the report if the pressure is 0 or if the touch point changed
+                if (_touchConvertedReport.InRange && _skipReport == false)
+                {
+                    _lastPos = _convertedReport.Position;
+                    base.Read(_convertedReport); // We send another report instead of overwriting the touch report since plugins might rely on it
+                }
+                else if (_skipReport)
+                {
+                    _lastTransformedTouchPos = null;
+                    _skipReport = false;
                 }
             }
-            else if (report is IAuxReport auxReport)
+            else if (deviceReport is IAbsolutePositionReport) // Restart the pen stopwatch when a pen report is received
+                if (TouchSettings.DisableWhenPenInRange)
+                    _penStopwatch.Restart();
+
+            base.Read(deviceReport);
+        }
+
+        protected override IAbsolutePositionReport Transform(IAbsolutePositionReport report)
+        {
+            if (report is not TouchConvertedReport)
+                return base.Transform(report);
+
+            var pos = Vector2.Transform(report.Position, TouchTransformationMatrix);
+            var delta = pos - _lastTransformedTouchPos;
+            _lastTransformedTouchPos = pos;
+
+            report.Position = delta.GetValueOrDefault();
+
+            return report;
+        }
+
+        protected override void OnOutput(IDeviceReport report)
+        {
+            if (report is IAuxReport auxReport)
             {
                 foreach (var auxFilter in AuxFilters)
                     auxReport = auxFilter.AuxFilter(auxReport);
             }
+
+            base.OnOutput(report);
         }
 
-        protected virtual bool HandleTouch(IDeviceReport report, ITouchReport touchReport)
-        {
-            if (TouchSettings == null || !TouchSettings.IsTouchToggled) return false;
-
-            // Check if the pen was in range recently and skip report if it was
-            if (TouchSettings.DisableWhenPenInRange)
-                if (_penStopwatch.Elapsed < TouchSettings.PenResetTimeSpan)
-                    return false;
-
-            _touchConvertedReport.HandleReport(touchReport, _lastPos, _maxPressure);
-
-            if (ShouldReport(report, ref _convertedReport))
-            {
-                _lastPos = _convertedReport.Position;
-                
-                // Cancel pressure on first report to avoid sudden panning
-                if (TouchSettings.DisablePressureEmulation == false && _lastTouchID == -1 && TouchConvertedReport.CurrentFirstTouchID != -1)
-                    _touchConvertedReport.Pressure = 0;
-
-                if (Pointer is IVirtualTablet pressureHandler)
-                    pressureHandler.SetPressure((float)_convertedReport.Pressure / (float)Tablet.Digitizer.MaxPressure);
-
-                if (TransposeTouch(_convertedReport) is Vector2 pos && _lastTouchID == TouchConvertedReport.CurrentFirstTouchID)
-                    Pointer.Translate(pos);
-
-                _lastTouchID = TouchConvertedReport.CurrentFirstTouchID;
-            }
-
-            return true;
-        }
-
-        protected bool ShouldReport(IDeviceReport report, ref ITabletReport tabletreport)
-        {
-            foreach (var gateFilter in this.GateFilters)
-                if (!gateFilter.Pass(report, ref tabletreport))
-                    return false;
-
-            return true;
-        }
-
-        public Vector2? TransposeTouch(ITabletReport report)
-        {
-            var deltaTime = _Touchstopwatch.Restart();
-
-            var pos = report.Position;
-
-            // Pre Filter
-            foreach (IFilter filter in this.preFilters ??= Array.Empty<IFilter>())
-                pos = filter.Filter(pos);
-
-            pos = Vector2.Transform(pos, this.TouchTransformationMatrix);
-
-            // Post Filter
-            foreach (IFilter filter in this.postFilters ??= Array.Empty<IFilter>())
-                pos = filter.Filter(pos);
-
-            var delta = pos - this._lastTransformedPos;
-            this._lastTransformedPos = pos;
-
-            if (_skipReport)
-            {
-                _skipReport = false;
-                return null;
-            }
-            return (deltaTime > ResetTime) ? null : delta;
-        }
+        #endregion
     }
 }
